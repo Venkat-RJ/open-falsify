@@ -35,4 +35,28 @@ theorem demoDistance : distanceCertificate 4 2 2 1 12 5 := by
 #print axioms scaledRow
 #print axioms demoDistance
 
+/-- A score depending on a discarded coordinate need not factor through a projection. -/
+theorem noQuadraticFactorization (a : Int) (ha : a ≠ 0) :
+    ¬ ∃ f : Int → Int, ∀ x y : Int, f x = a*(x*x+y*y) := by
+  intro h
+  obtain ⟨f, hf⟩ := h
+  have h0 := hf 0 0
+  have h1 := hf 0 1
+  simp at h0 h1
+  omega
+
+/-- Two inputs with identical retained features and opposite labels prevent exact reduction. -/
+theorem noReducedDecision (a t y : Int) (ht : 0 ≤ t) (hy : t < a*(y*y)) :
+    ¬ ∃ f : Int → Bool, ∀ x z : Int, f x = decide (a*(x*x+z*z) ≤ t) := by
+  intro h
+  obtain ⟨f, hf⟩ := h
+  have h0 : f 0 = true := by simpa [ht] using hf 0 0
+  have hn : ¬ a*(y*y) ≤ t := by omega
+  have h1 : f 0 = false := by simpa [hn] using hf 0 y
+  rw [h0] at h1
+  contradiction
+
+#print axioms noQuadraticFactorization
+#print axioms noReducedDecision
+
 end OpenFalsify
