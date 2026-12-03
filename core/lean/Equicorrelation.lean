@@ -14,7 +14,7 @@ theorem scaledSum (a b m k : Int) :
 
 /-- Row equation after clearing the denominator of the candidate inverse action. -/
 theorem scaledRow (a b m k x : Int) :
-    a*((a + b*m)*x - b*k) + b*(a*k) = a*(a + b*m)*x := by
+    a*((a + b*m)*x - b*k) + b*(a*k) = a*((a + b*m)*x) := by
   rw [Int.mul_sub]
   have h : a*(b*k) = b*(a*k) := by ac_rfl
   rw [h]
@@ -28,6 +28,7 @@ def distanceCertificate (m k d n numerator denominator : Int) : Prop :=
 
 -- Synthetic smoke test; not evidence about any research paper.
 theorem demoDistance : distanceCertificate 4 2 2 1 12 5 := by
+  unfold distanceCertificate
   decide
 
 #print axioms scaledSum
