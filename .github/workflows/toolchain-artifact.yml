@@ -1,0 +1,475 @@
+name: Package generic Lean runtime
+on:
+  workflow_dispatch:
+  push:
+    branches: [generic-toolchain-bootstrap]
+    paths: [.github/workflows/toolchain-artifact.yml]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MATHLIB_REV: 81f44aafd59c559a5f0474bfed4f95187cd79b39
+      LEAN_VERSION: 4.37.0-rc2
+      LEAN_ARCHIVE_SHA256: 21f6c1950765a2fcfd34d9925904fe0032f85ca0601df147037b38b3fe0a1ce6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download and verify official toolchain
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/lean-runtime"
+          mkdir -p "$bundle/toolchain" "$GITHUB_WORKSPACE/bundle-artifacts"
+          curl --fail --location --retry 3 --connect-timeout 20 \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/lean-$LEAN_VERSION-linux.tar.zst" \
+            --output "$RUNNER_TEMP/lean-release.tar.zst"
+          printf '%s  %s\n' "$LEAN_ARCHIVE_SHA256" "$RUNNER_TEMP/lean-release.tar.zst" | sha256sum --check -
+          tar --zstd -xf "$RUNNER_TEMP/lean-release.tar.zst" --strip-components=1 -C "$bundle/toolchain"
+          rm "$RUNNER_TEMP/lean-release.tar.zst"
+          printf '%s\n' "$bundle/toolchain/bin" >> "$GITHUB_PATH"
+          "$bundle/toolchain/bin/lean" --version
+          df -h "$RUNNER_TEMP"
+      - name: Fetch pinned source and targeted official cache
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/lean-runtime"
+          git init "$bundle/mathlib"
+          git -C "$bundle/mathlib" remote add origin https://github.com/leanprover-community/mathlib4.git
+          git -C "$bundle/mathlib" fetch --depth 1 origin "$MATHLIB_REV"
+          git -C "$bundle/mathlib" checkout --detach FETCH_HEAD
+          test "$(git -C "$bundle/mathlib" rev-parse HEAD)" = "$MATHLIB_REV"
+          test "$(cat "$bundle/mathlib/lean-toolchain")" = "leanprover/lean4:v$LEAN_VERSION"
+          cd "$bundle/mathlib"
+          lake exe cache get --cache-from=master \
+            Mathlib.LinearAlgebra.Matrix.PosDef \
+            Mathlib.LinearAlgebra.Matrix.Notation \
+            Mathlib.LinearAlgebra.Matrix.Determinant.Basic \
+            Mathlib.LinearAlgebra.Matrix.NonsingularInverse \
+            Mathlib.Analysis.SpecialFunctions.Log.Basic \
+            Mathlib.Probability.Distributions.Gaussian.Multivariate \
+            Mathlib.Probability.Distributions.Gaussian.Real \
+            Mathlib.Probability.Moments.Variance \
+            Mathlib.MeasureTheory.Measure.ProbabilityMeasure \
+            Mathlib.MeasureTheory.Integral.Lebesgue.Basic \
+            Mathlib.MeasureTheory.Function.ConvergenceInMeasure \
+            Mathlib.MeasureTheory.Measure.WithDensity \
+            Mathlib.MeasureTheory.Measure.Prod \
+            Mathlib.Tactic.NormNum \
+            Mathlib.Tactic.Linarith \
+            Mathlib.Tactic.FieldSimp \
+            Mathlib.Tactic.Ring \
+            Mathlib.Tactic.Positivity \
+            Mathlib.Tactic.FunProp \
+            Mathlib.Tactic.FinCases
+      - name: Check generic imports and arithmetic
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lean-runtime/mathlib"
+          cat > RuntimeSmoke.lean <<'LEAN'
+          import Mathlib.LinearAlgebra.Matrix.PosDef
+          import Mathlib.LinearAlgebra.Matrix.Notation
+          import Mathlib.LinearAlgebra.Matrix.Determinant.Basic
+          import Mathlib.LinearAlgebra.Matrix.NonsingularInverse
+          import Mathlib.Analysis.SpecialFunctions.Log.Basic
+          import Mathlib.Probability.Distributions.Gaussian.Multivariate
+          import Mathlib.Probability.Distributions.Gaussian.Real
+          import Mathlib.Probability.Moments.Variance
+          import Mathlib.MeasureTheory.Measure.ProbabilityMeasure
+          import Mathlib.MeasureTheory.Integral.Lebesgue.Basic
+          import Mathlib.MeasureTheory.Function.ConvergenceInMeasure
+          import Mathlib.MeasureTheory.Measure.WithDensity
+          import Mathlib.MeasureTheory.Measure.Prod
+          import Mathlib.Tactic.NormNum
+          import Mathlib.Tactic.Linarith
+          import Mathlib.Tactic.FieldSimp
+          import Mathlib.Tactic.Ring
+          import Mathlib.Tactic.Positivity
+          import Mathlib.Tactic.FunProp
+          import Mathlib.Tactic.FinCases
+          set_option autoImplicit false
+          #check ProbabilityTheory.gaussianReal
+          #check ProbabilityTheory.stdGaussian
+          #check ProbabilityTheory.multivariateGaussian
+          #check ProbabilityTheory.isGaussian_map
+          #check ProbabilityTheory.meas_ge_le_variance_div_sq
+          #check MeasureTheory.TendstoInMeasure
+          example : (2 : ℝ) + 2 = 4 := by norm_num
+          example (x : ℝ) : (x + 1)^2 = x^2 + 2*x + 1 := by ring
+          LEAN
+          lake env lean -DwarningAsError=true RuntimeSmoke.lean > "$GITHUB_WORKSPACE/bundle-artifacts/smoke-before.txt"
+          cat "$GITHUB_WORKSPACE/bundle-artifacts/smoke-before.txt"
+      - name: Remove native compilation files and recheck runtime
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, shutil
+          bundle = pathlib.Path(os.environ["RUNNER_TEMP"]) / "lean-runtime"
+          removed = 0
+          for root, dirs, files in os.walk(bundle):
+              for name in files:
+                  p = pathlib.Path(root) / name
+                  if p.suffix in {".a", ".o", ".c"}:
+                      removed += p.stat().st_size
+                      p.unlink()
+          for name in ["src", "include", "share"]:
+              p = bundle / "toolchain" / name
+              if p.exists():
+                  shutil.rmtree(p)
+          print("Removed native build bytes:", removed)
+          PY
+          cd "$RUNNER_TEMP/lean-runtime/mathlib"
+          lake env lean -DwarningAsError=true RuntimeSmoke.lean > "$GITHUB_WORKSPACE/bundle-artifacts/smoke-after.txt"
+          cat "$GITHUB_WORKSPACE/bundle-artifacts/smoke-after.txt"
+          du -sh "$RUNNER_TEMP/lean-runtime/toolchain" "$RUNNER_TEMP/lean-runtime/mathlib"
+      - name: Check relocation and provide local entrypoint
+        run: |
+          set -euo pipefail
+          mv "$RUNNER_TEMP/lean-runtime" "$RUNNER_TEMP/lean-runtime-relocated"
+          relocated="$RUNNER_TEMP/lean-runtime-relocated"
+          cd "$relocated/mathlib"
+          PATH="$relocated/toolchain/bin:$PATH" "$relocated/toolchain/bin/lake" env lean -DwarningAsError=true RuntimeSmoke.lean > "$GITHUB_WORKSPACE/bundle-artifacts/smoke-relocated.txt"
+          cd "$RUNNER_TEMP"
+          mv "$relocated" "$RUNNER_TEMP/lean-runtime"
+          cat > "$RUNNER_TEMP/lean-runtime/lean-local.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          bundle="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export PATH="$bundle/toolchain/bin:$PATH"
+          cd "$bundle/mathlib"
+          exec "$bundle/toolchain/bin/lake" env lean "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/lean-runtime/lean-local.sh"
+      - name: Package relocatable runtime and provenance
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/lean-runtime"
+          out="$GITHUB_WORKSPACE/bundle-artifacts"
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          bundle = pathlib.Path(os.environ["RUNNER_TEMP"]) / "lean-runtime"
+          data = {
+              "lean_version": os.environ["LEAN_VERSION"],
+              "lean_release_sha256": os.environ["LEAN_ARCHIVE_SHA256"],
+              "mathlib_commit": os.environ["MATHLIB_REV"],
+              "workflow_commit": os.environ["GITHUB_SHA"],
+              "modules": ["Mathlib.LinearAlgebra.Matrix.PosDef","Mathlib.LinearAlgebra.Matrix.Notation","Mathlib.LinearAlgebra.Matrix.Determinant.Basic","Mathlib.LinearAlgebra.Matrix.NonsingularInverse","Mathlib.Analysis.SpecialFunctions.Log.Basic","Mathlib.Probability.Distributions.Gaussian.Multivariate","Mathlib.Probability.Distributions.Gaussian.Real","Mathlib.Probability.Moments.Variance","Mathlib.MeasureTheory.Measure.ProbabilityMeasure","Mathlib.MeasureTheory.Integral.Lebesgue.Basic","Mathlib.MeasureTheory.Function.ConvergenceInMeasure","Mathlib.MeasureTheory.Measure.WithDensity","Mathlib.MeasureTheory.Measure.Prod","Mathlib.Tactic.NormNum","Mathlib.Tactic.Linarith","Mathlib.Tactic.FieldSimp","Mathlib.Tactic.Ring","Mathlib.Tactic.Positivity","Mathlib.Tactic.FunProp","Mathlib.Tactic.FinCases"],
+              "purpose": "Generic local Lean elaboration; no research claims or user data",
+              "pruning": "Removed .a/.o/.c plus toolchain src/include/share; kept .so/.ir/.olean/.olean.private/.olean.server/.ilean and sources",
+              "limitation": "Lean elaboration tested; native executable compilation is not supported by this slim runtime."
+          }
+          (bundle / "provenance.json").write_text(json.dumps(data, indent=2) + "\n")
+          (pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "bundle-artifacts" / "provenance.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
+          tar -C "$bundle" -cf - toolchain mathlib provenance.json lean-local.sh | zstd -T2 -3 > "$RUNNER_TEMP/lean-runtime.tar.zst"
+          sha256sum "$RUNNER_TEMP/lean-runtime.tar.zst" > "$out/archive-sha256.txt"
+          split -b 95000000 -d -a 2 "$RUNNER_TEMP/lean-runtime.tar.zst" "$out/runtime.part-"
+          test "$(find "$out" -maxdepth 1 -name 'runtime.part-*' | wc -l)" -le 32
+          cd "$out"
+          sha256sum runtime.part-* > parts-sha256.txt
+          ls -lh runtime.part-*
+      - name: Upload runtime provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-provenance
+          path: |
+            bundle-artifacts/provenance.json
+            bundle-artifacts/smoke-before.txt
+            bundle-artifacts/smoke-after.txt
+            bundle-artifacts/smoke-relocated.txt
+            bundle-artifacts/archive-sha256.txt
+            bundle-artifacts/parts-sha256.txt
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 00
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-00') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-00
+          path: bundle-artifacts/runtime.part-00
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 01
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-01') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-01
+          path: bundle-artifacts/runtime.part-01
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 02
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-02') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-02
+          path: bundle-artifacts/runtime.part-02
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 03
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-03') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-03
+          path: bundle-artifacts/runtime.part-03
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 04
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-04') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-04
+          path: bundle-artifacts/runtime.part-04
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 05
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-05') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-05
+          path: bundle-artifacts/runtime.part-05
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 06
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-06') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-06
+          path: bundle-artifacts/runtime.part-06
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 07
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-07') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-07
+          path: bundle-artifacts/runtime.part-07
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 08
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-08') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-08
+          path: bundle-artifacts/runtime.part-08
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 09
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-09') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-09
+          path: bundle-artifacts/runtime.part-09
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 10
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-10') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-10
+          path: bundle-artifacts/runtime.part-10
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 11
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-11') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-11
+          path: bundle-artifacts/runtime.part-11
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 12
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-12') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-12
+          path: bundle-artifacts/runtime.part-12
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 13
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-13') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-13
+          path: bundle-artifacts/runtime.part-13
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 14
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-14') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-14
+          path: bundle-artifacts/runtime.part-14
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 15
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-15') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-15
+          path: bundle-artifacts/runtime.part-15
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 16
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-16') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-16
+          path: bundle-artifacts/runtime.part-16
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 17
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-17') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-17
+          path: bundle-artifacts/runtime.part-17
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 18
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-18') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-18
+          path: bundle-artifacts/runtime.part-18
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 19
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-19') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-19
+          path: bundle-artifacts/runtime.part-19
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 20
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-20') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-20
+          path: bundle-artifacts/runtime.part-20
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 21
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-21') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-21
+          path: bundle-artifacts/runtime.part-21
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 22
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-22') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-22
+          path: bundle-artifacts/runtime.part-22
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 23
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-23') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-23
+          path: bundle-artifacts/runtime.part-23
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 24
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-24') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-24
+          path: bundle-artifacts/runtime.part-24
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 25
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-25') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-25
+          path: bundle-artifacts/runtime.part-25
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 26
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-26') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-26
+          path: bundle-artifacts/runtime.part-26
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 27
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-27') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-27
+          path: bundle-artifacts/runtime.part-27
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 28
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-28') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-28
+          path: bundle-artifacts/runtime.part-28
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 29
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-29') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-29
+          path: bundle-artifacts/runtime.part-29
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 30
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-30') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-30
+          path: bundle-artifacts/runtime.part-30
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload runtime part 31
+        if: ${{ hashFiles('bundle-artifacts/runtime.part-31') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lean-runtime-part-31
+          path: bundle-artifacts/runtime.part-31
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
