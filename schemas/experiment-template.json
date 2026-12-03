@@ -1,0 +1,18 @@
+{
+  "claim_id": "REPLACE",
+  "hypothesis_id": "REPLACE",
+  "run_id": "REPLACE",
+  "protocol_revision": "REPLACE",
+  "git_commit": "REPLACE",
+  "environment": {},
+  "seed": null,
+  "runtime_seconds": null,
+  "cost": {
+    "amount": null,
+    "currency": "USD"
+  },
+  "artifacts": [],
+  "observations": [],
+  "status": "planned",
+  "deviations": []
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "claim_id": "REPLACE",
+  "source": {
+    "paper_url": "REPLACE",
+    "paper_version": "REPLACE",
+    "location": "exact table/figure/theorem",
+    "quotation": "REPLACE"
+  },
+  "claim": "REPLACE",
+  "assumptions": [],
+  "protocol": {
+    "baseline": "REPLACE",
+    "metric": "REPLACE",
+    "decision_rule": "REPLACE",
+    "seeds": [],
+    "budget": "REPLACE",
+    "code_revision": "REPLACE",
+    "data_revision": "REPLACE"
+  },
+  "verifier": "UNREGISTERED",
+  "status": "draft"
+}

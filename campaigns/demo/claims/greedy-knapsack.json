@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "claim_id": "greedy-knapsack",
+  "source": {
+    "type": "synthetic demonstration",
+    "paper_url": null
+  },
+  "claim": "For every allowed 0/1 knapsack instance, descending value-to-weight ratio greedy achieves optimal value.",
+  "assumptions": [
+    "Positive integer item weights and values",
+    "Integer capacity 1..100",
+    "1..16 items",
+    "Each item weight and value 1..200",
+    "Greedy skips non-fitting items; equal ratios use original input index"
+  ],
+  "verifier": "knapsack-v1",
+  "status": "approved"
+}
